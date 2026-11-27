@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Replace theoretical rates with SMARAGD fits in the existing XRB format.
+"""Replace selected rates with SMARAGD fits in the existing XRB format.
 
 Based on the direction-aware search in astrog_mod.py (ntwk_gen 8ddd698).
 SMARAGD's numeric Z,N fields, never its product-name field, identify reactions.
 Reverse fits omit partition functions: the XRB solver applies them when the
-last integer (indinv) is 1. Original Q values and partition data are retained.
+last integer (indinv) is 1. The partition data are retained, and Q comes
+from the first replaced record or the partition masses for a table.
 """
 from __future__ import annotations
 
@@ -239,70 +240,94 @@ def reaction_identity(record: RateRecord, nuclides: list[Nuclide]) -> Reaction:
     return key
 
 
-def selected(record: RateRecord, key: Reaction, all_rates: bool, mode: int) -> bool:
-    if all_rates:  # Retain the original Ra26_all override semantics.
-        return True
-    if record.label not in THEORY_LABELS:
-        return False
-    if mode == 0:
-        return True
-    if mode == 1:
-        return key[0][0] < 47 and key[0][1] < 53
-    return record.section in MODE_CHANNELS[mode]
+def in_region(key, z_range, n_range, region_on):
+    def contains(zn):
+        z, n = zn
+        return ((z_range is None or z_range[0] <= z <= z_range[1])
+                and (n_range is None or n_range[0] <= n <= n_range[1]))
+
+    target, _, _, product = key
+    if region_on == 'target':
+        return contains(target)
+    if region_on == 'product':
+        return contains(product)
+    if region_on == 'both':
+        return contains(target) and contains(product)
+    return contains(target) or contains(product)
 
 
-def render_replacement(record: RateRecord, fit: Fit) -> str:
+def render_replacement(record: RateRecord, fit: Fit, q: float) -> str:
     reverse = int(fit.direction == 'reverse')
     # The textual marker and the solver's integer flag must agree.
     header = record.header.ljust(45)
     header = header[:39] + ('v' if reverse else ' ') + ' ra26' + header[45:]
     ids = record.ids[:7] + (reverse,)
     eol = '\r\n' if record.raw[0].endswith('\r\n') else '\n'
-    values = fit.coefficients + (record.q,)
+    values = fit.coefficients + (q,)
     return (header+eol + ''.join(f'{v:5d}' for v in ids)+eol
             + ''.join(f'{v:13.5e}' for v in values[:4])+eol
             + ''.join(f'{v:13.5e}' for v in values[4:])+eol)
 
 
-def convert(items, nuclides, fits, *, modify=True, all_rates=False, mode=0):
-    output, log, counts, seen = [], [], collections.defaultdict(collections.Counter), {}
+def convert(items, nuclides, fits, *, modify=True, all_rates=False, mode=0,
+            channels=None, z_range=None, n_range=None, region_on='either'):
+    allowed_channels = CHANNELS if channels is None else CHANNELS & channels
+    if not all_rates and mode in MODE_CHANNELS:
+        allowed_channels &= MODE_CHANNELS[mode]
+
+    output, log = [], []
+    counts = collections.defaultdict(collections.Counter)
+    replacement_lines = {}
     mass_by_zn = {n.zn: n.mass_excess for n in nuclides}
     mass_by_zn[(0, 0)] = 0.0
     for item in items:
         if not isinstance(item, RateRecord):
-            output.append(item); continue
-        if not modify or item.iaa or item.section not in CHANNELS:
-            output.extend(item.raw); continue
-        # Validate only the selectable records. Unrelated legacy entries stay intact.
-        if not all_rates and item.label not in THEORY_LABELS:
-            output.extend(item.raw); continue
-        key = reaction_identity(item, nuclides)
-        if not selected(item, key, all_rates, mode):
-            output.extend(item.raw); continue
-        require(key not in seen,
-                f'input:{item.line}: repeated selected reaction, previous line={seen.get(key)}')
-        seen[key] = item.line
-        counts[item.section]['selected'] += 1
-        fit = fits.get(key)
-        event = dict(section=item.section, input_line=item.line,
-                     reaction=' '.join(format_name(zn) for zn in key), old_label=item.label,
-                     status='replaced' if fit else 'kept_no_match',
-                     source=fit.source if fit else '', source_line=fit.line if fit else '',
-                     direction=fit.direction if fit else '', old_indinv=item.ids[7],
-                     new_indinv=int(fit.direction == 'reverse') if fit else item.ids[7],
-                     original_q=item.q, smaragd_q=fit.q if fit else '',
-                     mass_q='',
-                     q_difference=item.q-fit.q if fit else '')
-        event['mass_q'] = sum(mass_by_zn[zn] for zn in key[:2])-sum(mass_by_zn[zn] for zn in key[2:])
-        if fit is None:
-            counts[item.section]['kept_no_match'] += 1
+            output.append(item)
+            continue
+        if (not modify or item.section not in allowed_channels
+                or (not all_rates and item.label not in THEORY_LABELS)):
             output.extend(item.raw)
+            continue
+        key = reaction_identity(item, nuclides)
+        if not all_rates and mode == 1 and not (key[0][0] < 47 and key[0][1] < 53):
+            output.extend(item.raw)
+            continue
+        if not in_region(key, z_range, n_range, region_on):
+            output.extend(item.raw)
+            continue
+
+        section_counts = counts[item.section]
+        section_counts['selected'] += 1
+        fit = fits.get(key)
+        mass_q = sum(mass_by_zn[zn] for zn in key[:2]) - sum(mass_by_zn[zn] for zn in key[2:])
+        output_q = ''
+        if fit is None:
+            status = 'kept_no_match'
+            section_counts[status] += 1
+            output.extend(item.raw)
+        elif key in replacement_lines:
+            status = 'removed_duplicate'
+            section_counts[status] += 1
         else:
-            counts[item.section][fit.direction] += 1
-            counts[item.section]['flag_changed'] += item.ids[7] != int(fit.direction == 'reverse')
-            output.append(render_replacement(item, fit))
-        log.append(event)
-    return ''.join(output), log, {k: dict(v) for k, v in counts.items()}
+            status = 'replaced'
+            replacement_lines[key] = item.line
+            output_q = item.q if item.q is not None else mass_q
+            section_counts[fit.direction] += 1
+            section_counts['flag_changed'] += item.ids[7] != int(fit.direction == 'reverse')
+            output.append(render_replacement(item, fit, output_q))
+
+        log.append(dict(
+            section=item.section, input_line=item.line,
+            reaction=' '.join(format_name(zn) for zn in key), old_label=item.label,
+            status=status, source=fit.source if fit else '', source_line=fit.line if fit else '',
+            direction=fit.direction if fit else '', old_indinv=item.ids[7],
+            new_indinv=int(fit.direction == 'reverse') if fit else item.ids[7],
+            original_q=item.q, smaragd_q=fit.q if fit else '', mass_q=mass_q,
+            q_difference=item.q - fit.q if fit and item.q is not None else '',
+            input_fit_terms=len(item.terms), replacement_input_line=replacement_lines.get(key, ''),
+            output_q=output_q,
+        ))
+    return ''.join(output), log, {section: dict(values) for section, values in counts.items()}
 
 
 def tsv(rows):
@@ -321,38 +346,69 @@ def main(argv=None):
     parser.add_argument('--selection', type=int, choices=range(5), default=n_selec,
                         help='0:all, 1:Z<47,N<53, 2:pg/gp, 3:ap/pa/ag/ga, 4:ng/gn/np/pn')
     parser.add_argument('--all-rates', action='store_true', default=Ra26_all,
-                        help='Override theory labels and selection, as original Ra26_all did')
+                        help='Allow every original label and ignore legacy --selection; apply explicit filters')
+    parser.add_argument('--channels', nargs='+', action='extend', metavar='CHANNEL',
+                        help='Limit to directed channels (e.g. pg gp or pg,gp); repeatable')
+    parser.add_argument('--z-range', type=int, nargs=2, metavar=('MIN', 'MAX'),
+                        help='Inclusive proton-number bounds')
+    parser.add_argument('--n-range', type=int, nargs=2, metavar=('MIN', 'MAX'),
+                        help='Inclusive neutron-number bounds')
+    parser.add_argument('--region-on', choices=('target', 'product', 'either', 'both'),
+                        default='either', help='Which nuclei must be within both bounds (default: either)')
     parser.add_argument('--no-modify', action='store_true', default=not (Rate_mod and Ra26))
     parser.add_argument('--force', action='store_true', help='Replace existing generated output files')
     args = parser.parse_args(argv)
+    channels = None
+    if args.channels:
+        channels = {channel.strip().lower() for group in args.channels for channel in group.split(',')}
+        invalid = channels - CHANNELS
+        if invalid:
+            parser.error(f'unknown channels: {", ".join(repr(c) for c in sorted(invalid))}; '
+                         f'choose from {", ".join(sorted(CHANNELS))}')
+    for option, bounds in (('--z-range', args.z_range), ('--n-range', args.n_range)):
+        if bounds is not None and not 0 <= bounds[0] <= bounds[1]:
+            parser.error(f'{option} requires 0 <= MIN <= MAX')
     try:
         part_path, rate_path = args.input_dir/'part-v3.z897', args.input_dir/'rate-v3.z897c'
         nuclides = read_partition(part_path)
         items = read_rates(rate_path)
         fits, mismatches = ({}, []) if args.no_modify else read_smaragd(args.smaragd_dir)
-        result, events, counts = convert(items, nuclides, fits, modify=not args.no_modify,
-                                         all_rates=args.all_rates, mode=args.selection)
+        result, events, counts = convert(
+            items, nuclides, fits, modify=not args.no_modify,
+            all_rates=args.all_rates, mode=args.selection, channels=channels,
+            z_range=args.z_range, n_range=args.n_range, region_on=args.region_on,
+        )
+        rate_bytes = result.encode('ascii')
+        statuses = collections.Counter(event['status'] for event in events)
         inputs = [part_path, rate_path]
         if not args.no_modify:
             inputs += [args.smaragd_dir/f'fits_{p}.dat' for p in ('p', 'n', 'a')]
         summary = dict(selection=args.selection, all_rates=args.all_rates, modify=not args.no_modify,
+                       channels=sorted(channels) if channels is not None else None,
+                       z_range=args.z_range, n_range=args.n_range, region_on=args.region_on,
                        converter_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                       rate_sha256=hashlib.sha256(rate_bytes).hexdigest(),
                        partition_nuclei=len(nuclides), source_name_mismatches=len(mismatches),
-                       selected=len(events), replaced=sum(e['status']=='replaced' for e in events),
-                       kept_no_match=sum(e['status']=='kept_no_match' for e in events),
-                       by_section=counts, q_policy='Preserve input Q; solver recomputes Q from partition masses',
+                       selected=len(events), replaced=statuses['replaced'],
+                       removed_duplicate=statuses['removed_duplicate'], kept_no_match=statuses['kept_no_match'],
+                       by_section=counts, q_policy='First replaced input Q, or partition mass Q for a table; '
+                                                   'solver recomputes Q from partition masses',
                        reverse_policy='indinv=1 only for the SMARAGD reverse fit; solver applies PF ratio',
                        inputs=[dict(path=str(p.resolve()), sha256=hashlib.sha256(p.read_bytes()).hexdigest()) for p in inputs])
-        outputs = {'rate.dat': result, 'net_nz.dat': ''.join(f'{n.zn[1]:5d}{n.zn[0]:5d}{n.a:5d}\n' for n in nuclides),
-                   'replacement_log.tsv': tsv(events), 'source_label_mismatches.tsv': tsv(mismatches),
-                   'summary.json': json.dumps(summary, indent=2)+'\n'}
+        outputs = {
+            'rate.dat': rate_bytes,
+            'net_nz.dat': ''.join(f'{n.zn[1]:5d}{n.zn[0]:5d}{n.a:5d}\n' for n in nuclides).encode('ascii'),
+            'replacement_log.tsv': tsv(events).encode('ascii'),
+            'source_label_mismatches.tsv': tsv(mismatches).encode('ascii'),
+            'summary.json': (json.dumps(summary, indent=2) + '\n').encode('ascii'),
+        }
         for name in outputs:
             path = args.output_dir/name
             require(path.resolve() not in {p.resolve() for p in inputs}, f'Output would overwrite input: {path}')
             require(args.force or not path.exists(), f'Output exists: {path}; use another directory or --force')
         args.output_dir.mkdir(parents=True, exist_ok=True)
         for name, content in outputs.items():
-            (args.output_dir/name).write_bytes(content.encode('ascii'))
+            (args.output_dir/name).write_bytes(content)
         print(json.dumps(summary, indent=2))
         return 0
     except (RateError, OSError, ValueError, IndexError) as exc:
